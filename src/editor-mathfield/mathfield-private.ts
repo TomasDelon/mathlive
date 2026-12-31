@@ -1,3 +1,4 @@
+import { isWithinUnlockedPrompt } from '../editor-model/prompt-utils';
 import type {
   ContentChangeOptions,
   Keybinding,
@@ -33,7 +34,13 @@ import {
   removeComposition,
   updateComposition,
 } from '../editor-model/composition';
-import { addRowAfter, addColumnAfter } from '../editor-model/array';
+import {
+  insertArrayCell,
+  isAutomaticRowComment,
+  insertContinuationOperator,
+  isRowCommentAtom,
+  canInsertRowCommentText,
+} from '../editor-model/array';
 
 import {
   delegateKeyboardEvents,
@@ -664,7 +671,7 @@ If you are using Vue, this may be because you are using the runtime-only build o
       !this.disabled &&
       this.contentEditable &&
       this.model.findAtom(
-        (a: PromptAtom) => a.type === 'prompt' && !a.locked
+        (a: PromptAtom) => a.type === 'prompt' && isWithinUnlockedPrompt(a)
       ) !== undefined
     );
   }
@@ -682,9 +689,8 @@ If you are using Vue, this may be because you are using the runtime-only build o
 
     const ancestor = Atom.commonAncestor(anchor, cursor);
 
-    if (ancestor?.type === 'prompt' || ancestor?.parentPrompt) return true;
-
-    return false;
+    // A caret can remain inside a prompt after its enclosing prompt is locked.
+    return isWithinUnlockedPrompt(ancestor);
   }
 
   get letterShapeStyle(): 'tex' | 'iso' | 'french' | 'upright' {
@@ -1236,6 +1242,14 @@ If you are using Vue, this may be because you are using the runtime-only build o
 
     if (s.length === 0 && this.model.selectionIsCollapsed) return false;
 
+    const literalComment =
+      options?.insertionMode !== 'replaceAll' &&
+      (options?.mode === 'text' ||
+        (options?.mode === 'auto' && this.model.mode === 'text')) &&
+      isAutomaticRowComment(this.model);
+    if (literalComment && !canInsertRowCommentText(this.model, s, options))
+      return false;
+
     // This code path is used when inserting content from the virtual keyboard
     // (i.e. inserting `\sin`). We need to ignore previous key combinations
     // in this case
@@ -1251,11 +1265,24 @@ If you are using Vue, this may be because you are using the runtime-only build o
       globalThis.MathfieldElement.playSound('keypress');
     }
 
-    if (s === '\\\\') {
-      // This string is interpreted as an "insert row after" command
-      addRowAfter(this.model);
-    } else if (s === '&') addColumnAfter(this.model);
-    else {
+    if (
+      !literalComment &&
+      (!options.insertionMode ||
+        options.insertionMode === 'replaceSelection') &&
+      (!options.mode || options.mode === 'auto' || options.mode === 'math')
+    ) {
+      const replaced = insertContinuationOperator(this.model, s);
+      if (replaced !== undefined) {
+        requestUpdate(this);
+        if (options.scrollIntoView) this.scrollIntoView();
+        return replaced;
+      }
+    }
+
+    if (!literalComment && (s === '\\\\' || s === '&')) {
+      if (!insertArrayCell(this.model, s === '&' ? 'column' : 'row'))
+        return false;
+    } else {
       if (this.model.selectionIsCollapsed) {
         const style = { ...computeInsertStyle(this) };
         // If we're inserting a non-alphanumeric character, reset the variant
@@ -1264,11 +1291,11 @@ If you are using Vue, this may be because you are using the runtime-only build o
           style.variantStyle = undefined;
         }
 
-        ModeEditor.insert(this.model, s, { style, ...options });
-      } else ModeEditor.insert(this.model, s, options);
+        if (!ModeEditor.insert(this.model, s, { style, ...options }))
+          return false;
+      } else if (!ModeEditor.insert(this.model, s, options)) return false;
+      this.snapshot(`insert-${this.model.at(this.model.position).type}`);
     }
-
-    this.snapshot(`insert-${this.model.at(this.model.position).type}`);
 
     requestUpdate(this);
     if (options.scrollIntoView) this.scrollIntoView();
@@ -1293,33 +1320,8 @@ If you are using Vue, this may be because you are using the runtime-only build o
 
     const { model } = this;
 
-    //
-    // 1. Confirm that the mode change is allowed
-    //
-    // Dispatch event with the option of canceling.
-    // Set the mode to the requested mode so the event handler can inspect it.
-    const previousMode = model.mode;
-    model.mode = mode;
-    if (
-      this.host &&
-      !this.host.dispatchEvent(
-        new Event('mode-change', {
-          bubbles: true,
-          composed: true,
-          cancelable: true,
-        })
-      )
-    ) {
-      model.mode = previousMode;
-      return;
-    }
+    if (!model.canChangeMode(mode)) return;
 
-    // Restore to the current mode
-    model.mode = previousMode;
-
-    //
-    // 2. Perform the mode change, accounting for selection and prefix/suffix
-    //
     model.deferNotifications(
       {
         content: Boolean(suffix) || Boolean(prefix),
@@ -1618,6 +1620,8 @@ If you are using Vue, this may be because you are using the runtime-only build o
       console.error(`MathLive {{SDK_VERSION}}: unknown prompt ${id}`);
       return;
     }
+    const previousCorrectness = prompt.correctness;
+    const previousLocked = prompt.locked;
     if (state === 'undefined') prompt.correctness = undefined;
     else if (typeof state === 'string') prompt.correctness = state;
 
@@ -1625,6 +1629,11 @@ If you are using Vue, this may be because you are using the runtime-only build o
       prompt.locked = locked;
       prompt.captureSelection = locked;
     }
+    if (
+      prompt.correctness !== previousCorrectness ||
+      prompt.locked !== previousLocked
+    )
+      prompt.isDirty = true;
 
     requestUpdate(this);
   }
@@ -1677,6 +1686,24 @@ If you are using Vue, this may be because you are using the runtime-only build o
     return false;
   }
 
+  runStructuralTransaction(
+    edit: () => void,
+    shortcutOrigin?: ModelState
+  ): void {
+    try {
+      this.undoManager.runStructuralTransaction(
+        edit,
+        () => this.snapshot(undefined, shortcutOrigin),
+        shortcutOrigin
+      );
+    } catch (error) {
+      // Rollback reconstructs the native root; refresh its DOM atom bindings.
+      this.dirty = false;
+      requestUpdate(this);
+      throw error;
+    }
+  }
+
   stopCoalescingUndo(): void {
     this.undoManager.stopCoalescing(this.model.selection);
   }
@@ -1715,7 +1742,7 @@ If you are using Vue, this may be because you are using the runtime-only build o
     this.undoManager?.reset();
   }
 
-  onSelectionDidChange(): void {
+  onSelectionDidChange(preserveMode = false): void {
     const model = this.model;
 
     // Keep the content of the keyboard sink in sync with the selection.
@@ -1733,7 +1760,17 @@ If you are using Vue, this may be because you are using the runtime-only build o
       const latexGroup = getLatexGroup(model);
       const pos = model.position;
       const cursor = model.at(pos);
-      const mode = cursor.mode ?? effectiveMode(this.options);
+      // The leading boundary of an owned literal comment is a math spacing
+      // atom. Keep an existing text caret there when navigating or restoring
+      // history; switching mode would record a new edit and discard Redo.
+      const commentStart =
+        model.mode === 'text' &&
+        cursor.command === '\\qquad' &&
+        cursor.rightSibling?.mode === 'text' &&
+        isRowCommentAtom(cursor.rightSibling);
+      const mode = commentStart
+        ? 'text'
+        : (cursor.mode ?? effectiveMode(this.options));
       if (
         latexGroup &&
         (pos < model.offsetOf(latexGroup.firstChild) ||
@@ -1752,8 +1789,9 @@ If you are using Vue, this may be because you are using the runtime-only build o
         else if (latexGroup && sibling?.mode !== 'latex')
           model.position = pos - 1;
         else {
-          // We may have moved from math to text, or text to math.
-          this.switchMode(mode);
+          // A restored caret may be in math mode just after a text run.
+          // Switching modes here would snapshot a new edit and discard redo.
+          if (!preserveMode) this.switchMode(mode);
         }
       }
     }
