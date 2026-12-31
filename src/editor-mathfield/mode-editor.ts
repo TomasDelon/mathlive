@@ -1,4 +1,6 @@
 import type { ParseMode } from '../public/core-types';
+import { Atom, fromJson } from '../core/atom';
+import { selectedRows } from '../editor-model/row-navigation';
 import { TextAtom } from '../atoms/text';
 import { _Model } from '../editor-model/model-private';
 import { range } from '../editor-model/selection-utils';
@@ -25,6 +27,28 @@ export const defaultExportHook = (
 
   return latex;
 };
+
+// A native selection spanning entire rows has cell sentinels, but no
+// enclosing environment. Copy an independent slice so column membership,
+// authored empty cells, gaps and comments survive in both clipboard flavors.
+function rowSlice(model: _Model): Atom | undefined {
+  const selection = selectedRows(model);
+  if (!selection) return undefined;
+  const { array, first, last } = selection;
+  const json = array.toJson();
+  json.array = json.array.slice(first, last + 1);
+  json.rowGaps = array.rowGaps.slice(first, last);
+  if (array.rowLines.length) {
+    json.rowLines = array.rowLines
+      .filter((line) => line > first && line <= last)
+      .map((line) => line - first);
+  }
+  delete json.verbatimLatex;
+  delete json.generatedContinuation;
+  delete json.continuationOrigin;
+  delete json.continuationOrigins;
+  return fromJson(json);
+}
 
 /** @internal */
 export class ModeEditor {
@@ -55,6 +79,9 @@ export class ModeEditor {
     });
     if (!mathfield.host?.dispatchEvent(redispatchedEvent)) return false;
 
+    // A selected row may end in a text annotation. Replace the whole
+    // structure through the math clipboard handler, not its final cell.
+    if (mode === 'text' && selectedRows(mathfield.model)) mode = 'math';
     return ModeEditor._modes[mode].onPaste(mathfield, data);
   }
 
@@ -69,7 +96,10 @@ export class ModeEditor {
       ? [0, model.lastOffset]
       : range(model.selection);
 
-    const latex = model.getValue(exportRange, format);
+    const rows = format === 'latex' ? rowSlice(model) : undefined;
+    const latex = rows
+      ? Atom.serialize([rows], { defaultMode: 'math' })
+      : model.getValue(exportRange, format);
 
     navigator.clipboard.writeText(latex).then(
       () => {
@@ -92,7 +122,8 @@ export class ModeEditor {
       ? [0, model.lastOffset]
       : range(model.selection);
 
-    let atoms = model.getAtoms(exportRange);
+    const rows = rowSlice(model);
+    let atoms = rows ? [rows] : model.getAtoms(exportRange);
     if (atoms.every((x) => x.mode === 'text' || !x.mode)) {
       // If the entire selection is in text mode, put the selection as plain
       // text on the clipboard
@@ -118,7 +149,8 @@ export class ModeEditor {
       // 1. Get LaTeX of selection
       //
       let latex: string;
-      if (atoms.length === 1 && atoms[0].verbatimLatex !== undefined)
+      if (rows) latex = Atom.serialize([rows], { defaultMode: 'math' });
+      else if (atoms.length === 1 && atoms[0].verbatimLatex !== undefined)
         latex = atoms[0].verbatimLatex;
       else latex = model.getValue(exportRange, 'latex-expanded');
 

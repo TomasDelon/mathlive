@@ -11,6 +11,7 @@ jest.mock('../src/public/mathfield-element', () => ({
 }));
 import * as continuationKernel from '../src/editor-model/continuation-kernel';
 import { _Mathfield } from '../src/editor-mathfield/mathfield-private';
+import { MathModeEditor } from '../src/editor-mathfield/mode-editor-math';
 import { parseLatex } from '../src/core/parser';
 import { Atom } from '../src/core/atom-class';
 import { fromJson } from '../src/core/atom';
@@ -899,6 +900,75 @@ test('explicit outer group navigation preserves chosen row, source and native hi
   const pending = structuredClone(model.getState());
   expect(moveAlignmentGroup(model, 'previous')).toBe(false);
   expect(model.getState()).toEqual(pending);
+});
+
+test('native rich paste has one reversible history step and does not import transient provenance', () => {
+  const source = setup();
+  source.model.position = source.model.offsetOf(
+    source.array().getCell(0, 1)!.at(-1)!
+  );
+  expect(continueAlignedRow(source.model)).toBe(true);
+  const sourceState = structuredClone(source.model.getState());
+  const json = JSON.stringify(
+    source.model.root
+      .body!.filter((a) => a.type !== 'first')
+      .map((a) => a.toJson())
+  );
+  const target = setup();
+  target.model.root.body = [];
+  target.model.position = 0;
+  target.history.reset();
+  target.history.snapshot();
+  Object.defineProperty(target.model.mathfield, 'isSelectionEditable', {
+    value: true,
+  });
+  const before = structuredClone(target.model.getState());
+  const data = {
+    getData: (type: string) =>
+      type === 'application/json+mathlive' ? json : '',
+  } as DataTransfer;
+  expect(new MathModeEditor().onPaste(target.model.mathfield, data)).toBe(true);
+  const after = structuredClone(target.model.getState());
+  const imported = target.model.root.body![1] as ArrayAtom;
+  expect(rows(imported)).toEqual(rows(source.array()));
+  expect(imported.generatedContinuation).toBeUndefined();
+  expect(source.model.getState()).toEqual(sourceState);
+  expect(target.history.undo()).toBe(true);
+  expect(target.model.getState()).toEqual(before);
+  expect(target.history.canUndo()).toBe(false);
+  expect(target.history.redo()).toBe(true);
+  expect(target.model.getState()).toEqual(after);
+});
+test('failed native rich paste preserves the existing redo branch and exact original selection', () => {
+  const target = setup();
+  target.model.root.body = [];
+  target.model.position = 0;
+  target.history.reset();
+  target.history.snapshot();
+  target.model.root.body = parseLatex('z');
+  target.model.position = target.model.lastOffset;
+  target.history.snapshot();
+  expect(target.history.undo()).toBe(true);
+  Object.defineProperty(target.model.mathfield, 'isSelectionEditable', {
+    value: true,
+  });
+  const before = structuredClone(target.model.getState()),
+    snapshot = target.model.mathfield.snapshot.bind(target.model.mathfield);
+  jest.spyOn(target.model.mathfield, 'snapshot').mockImplementationOnce(() => {
+    snapshot();
+    throw Error('EXPECTED_PASTE_SNAPSHOT_FAILURE');
+  });
+  const data = {
+    getData: (type: string) =>
+      type === 'application/json+mathlive' ? JSON.stringify(['a']) : '',
+  } as DataTransfer;
+  expect(() =>
+    new MathModeEditor().onPaste(target.model.mathfield, data)
+  ).toThrow('EXPECTED_PASTE_SNAPSHOT_FAILURE');
+  expect(target.model.getState()).toEqual(before);
+  expect(target.history.canRedo()).toBe(true);
+  expect(target.history.redo()).toBe(true);
+  expect(Atom.serialize(target.model.root.body!, {})).toBe('z');
 });
 
 test.each(['x=1', 'x<2', 'x\\le 2', 'x\\ne 0', '\\frac{x}{2}=1', 'x^2=16'])(
