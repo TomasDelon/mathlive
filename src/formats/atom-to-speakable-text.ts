@@ -1,3 +1,4 @@
+import type { OverunderAtom } from '../atoms/overunder';
 import { Atom } from '../core/atom';
 
 import { toMathML } from './atom-to-math-ml';
@@ -151,6 +152,9 @@ const PLAIN_PRONUNCIATION: Record<string, string> = Object.fromEntries(
 
 const ENVIRONMENTS_NAMES = {
   'array': 'array',
+  'aligned': 'aligned array',
+  'alignedat': 'aligned array',
+  'cases': 'cases',
   'matrix': 'matrix',
   'pmatrix': 'parenthesis matrix',
   'bmatrix': 'square brackets matrix',
@@ -405,21 +409,28 @@ function atomToSpeakableFragment(
       const array = (atom as ArrayAtom).rows;
       const environment = (atom as ArrayAtom).environmentName;
 
-      if (Object.keys(ENVIRONMENTS_NAMES).includes(environment)) {
-        result += ` begin ${ENVIRONMENTS_NAMES[environment]} `;
-        for (let i = 0; i < array.length; i++) {
-          if (i > 0) result += ',';
-          result += ` row ${i + 1} `;
-          for (let j = 0; j < array[i].length; j++) {
-            if (j > 0) result += ',';
-            result += ` column ${j + 1}: `;
-            result += atomToSpeakableFragment('math', array[i][j]);
-          }
+      // Unknown layout names remain generic arrays; narrate their actual tree
+      // without claiming a semantic classification or inferring new axes.
+      const name = Object.prototype.hasOwnProperty.call(
+        ENVIRONMENTS_NAMES,
+        environment
+      )
+        ? ENVIRONMENTS_NAMES[environment]
+        : 'array';
+      result += ` begin ${name} `;
+      for (let i = 0; i < array.length; i++) {
+        if (i > 0) result += ',';
+        result += ` row ${i + 1} `;
+        for (let j = 0; j < array[i].length; j++) {
+          if (j > 0) result += ',';
+          result += ` column ${j + 1}: `;
+          const cell = array[i][j];
+          result += cell?.some((a) => a.type !== 'first')
+            ? atomToSpeakableFragment('math', cell)
+            : 'blank';
         }
-        result += ` end ${ENVIRONMENTS_NAMES[environment]} `;
       }
-
-      // @todo add support for other array environments
+      result += ` end ${name} `;
       break;
     case 'group':
       if (command === '\\ne') result += ' not equal ';
@@ -533,8 +544,32 @@ function atomToSpeakableFragment(
     case 'rule':
       // @todo
       break;
-    case 'overunder':
-      {
+    case 'overunder': {
+      const decoration = atom as OverunderAtom;
+      const name =
+        decoration.svgBelow === 'underbrace'
+          ? 'under brace'
+          : decoration.svgAbove === 'overbrace'
+            ? 'over brace'
+            : undefined;
+      if (name) {
+        result +=
+          ` begin ${name} ` +
+          atomToSpeakableFragment('math', atom.body) +
+          ` end ${name} `;
+        if (atom.subsupPlacement === 'over-under') {
+          if (!atom.hasEmptyBranch('subscript')) {
+            result +=
+              ' lower label ' + atomToSpeakableFragment('math', atom.subscript);
+          }
+          if (!atom.hasEmptyBranch('superscript')) {
+            result +=
+              ' upper label ' +
+              atomToSpeakableFragment('math', atom.superscript);
+          }
+          supsubHandled = true;
+        }
+      } else {
         const OVER_ARROWS = {
           '\\overrightarrow': 'right arrow over ',
           '\\overleftarrow': 'left arrow over ',
@@ -547,6 +582,7 @@ function atomToSpeakableFragment(
         }
       }
       break;
+    }
     case 'overlap':
       // @todo
       break;
