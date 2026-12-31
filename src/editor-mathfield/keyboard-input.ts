@@ -6,7 +6,10 @@ import { Atom } from '../core/atom';
 
 import { keyboardEventToChar, keyboardEventToString } from '../editor/keyboard';
 import { getInlineShortcut } from '../editor/shortcuts';
-import { getMatchingKeybinding } from '../editor/keybindings';
+import {
+  getMatchingKeybinding,
+  type NormalizedKeybinding,
+} from '../editor/keybindings';
 import { HAPTIC_FEEDBACK_DURATION, SelectorPrivate } from '../editor/commands';
 import {
   getActiveKeyboardLayout,
@@ -111,6 +114,7 @@ export function onKeystroke(
   // 4. Let's try to find a matching inline shortcut
   let shortcut: string | undefined;
   let shortcutLength = 0; // How many keys were consumed by the shortcut
+  let binding: NormalizedKeybinding | undefined;
   let selector: Selector | '' | [Selector, ...any[]] = '';
   let stateIndex = 0;
 
@@ -217,10 +221,9 @@ export function onKeystroke(
     // A bound quote explicitly chooses the mode. Resolve it before smart
     // mode can reinterpret the preceding word and reverse the toggle.
     if (mathfield.options.smartMode && !shortcut && evt.key === '"') {
-      selector = (getMatchingKeybinding(mathfield.keybindings, model.mode, evt)
-        ?.command ?? '') as Selector | '' | [Selector, ...any[]];
+      binding = getMatchingKeybinding(mathfield.keybindings, model.mode, evt);
     }
-    if (mathfield.options.smartMode && !selector) {
+    if (mathfield.options.smartMode && !binding) {
       if (shortcut) {
         // If we found a shortcut (e.g. "alpha"),
         // switch to math mode and insert it
@@ -238,9 +241,7 @@ export function onKeystroke(
   // Shift+Backquote is a keybinding that inserts "\~"", but "~~" is a
   // shortcut for "\approx" and needs to have priority over Shift+Backquote
   if (!shortcut) {
-    const binding = selector
-      ? undefined
-      : getMatchingKeybinding(mathfield.keybindings, model.mode, evt);
+    binding ??= getMatchingKeybinding(mathfield.keybindings, model.mode, evt);
     if (binding) selector = binding.command as Selector | [Selector, ...any[]];
 
     const customBinding =

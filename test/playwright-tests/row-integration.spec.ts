@@ -127,30 +127,34 @@ for (const [key, command, position] of [
     }
   );
 
-test('explicit row shortcuts work when contextual keys are disabled', async ({
-  page,
-}) => {
-  const field = page.locator('#mf-1');
-  await field.evaluate((mf: MathfieldElement) => {
-    mf.experimentalRowContinuation = false;
-    mf.value = String.raw`\begin{gathered}x=1\\y=2\end{gathered}`;
-    mf.position = 2;
-    mf.keybindings = [
-      { key: '[F4]', command: 'selectRow' },
-      { key: '[F6]', command: 'toggleRowComment' },
-    ];
-  });
-  await page.keyboard.press('F4');
-  expect(
-    await field.evaluate((mf: MathfieldElement) => mf.selection.ranges)
-  ).toEqual([[1, 4]]);
-  await field.evaluate((mf: MathfieldElement) => {
-    mf.position = 4;
-  });
-  await page.keyboard.press('F6');
-  await expect(field).toHaveJSProperty('mode', 'text');
-  await page.keyboard.type('note');
-  expect(await field.evaluate((mf: MathfieldElement) => mf.value)).toContain(
-    '\\text{note}'
+for (const key of ['F6', 'Shift+Quote'])
+  test(
+    'explicit row shortcuts work when contextual keys are disabled: ' + key,
+    async ({ page }) => {
+      const field = page.locator('#mf-1');
+      await field.evaluate((mf: MathfieldElement) => {
+        mf.experimentalRowContinuation = false;
+        mf.smartMode = true;
+        mf.value = String.raw`\begin{gathered}x=1\\y=2\end{gathered}`;
+        mf.position = 2;
+        mf.keybindings = [
+          { key: '[F4]', command: 'selectRow' },
+          { key: '[F6]', command: 'toggleRowComment' },
+          { key: 'shift+[Quote]', command: 'toggleRowComment' },
+        ];
+      });
+      await page.keyboard.press('F4');
+      expect(
+        await field.evaluate((mf: MathfieldElement) => mf.selection.ranges)
+      ).toEqual([[1, 4]]);
+      await field.evaluate((mf: MathfieldElement) => {
+        mf.position = 4;
+      });
+      await page.keyboard.press(key);
+      await expect(field).toHaveJSProperty('mode', 'text');
+      await page.keyboard.type('note');
+      expect(
+        await field.evaluate((mf: MathfieldElement) => mf.value)
+      ).toContain('\\text{note}');
+    }
   );
-});
