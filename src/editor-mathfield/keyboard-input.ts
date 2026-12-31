@@ -220,9 +220,8 @@ export function onKeystroke(
     // e.g. "slope = rise/run"
     // A bound quote explicitly chooses the mode. Resolve it before smart
     // mode can reinterpret the preceding word and reverse the toggle.
-    if (mathfield.options.smartMode && !shortcut && evt.key === '"') {
+    if (mathfield.options.smartMode && !shortcut && evt.key === '"')
       binding = getMatchingKeybinding(mathfield.keybindings, model.mode, evt);
-    }
     if (mathfield.options.smartMode && !binding) {
       if (shortcut) {
         // If we found a shortcut (e.g. "alpha"),
