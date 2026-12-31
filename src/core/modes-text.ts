@@ -70,6 +70,10 @@ function emitSizeTextRun(run: Atom[], options: ToLatexOptions): string[] {
         '\\Huge',
       ][x[0].style.fontSize ?? ''] ?? '';
 
+    // The enclosing text group owns an empty comment's final style.
+    // A nested group would parse as content instead of an empty marker.
+    if (command && x.every((a) => a.type === 'text' && a.value === ''))
+      return joinLatex([command, ...s]);
     return command ? `{${command} ${joinLatex(s)}}` : joinLatex(s);
   });
 }
@@ -82,13 +86,14 @@ function emitFontFamilyTextRun(
   return getPropertyRuns(run, 'fontFamily').map((x: Atom[]) => {
     needsWrap =
       needsWrap &&
-      !x.every(
-        (x) =>
-          x.style.fontFamily ||
-          x.style.fontShape ||
-          x.style.fontSeries ||
-          (x.style.fontSize && x.value !== '"')
-      );
+      (x.some((a) => a.type === 'text' && a.value === '') ||
+        !x.every(
+          (x) =>
+            x.style.fontFamily ||
+            x.style.fontShape ||
+            x.style.fontSeries ||
+            (x.style.fontSize && x.value !== '"')
+        ));
     const s = emitSizeTextRun(x, options);
     const { fontFamily } = x[0].style;
     const command =

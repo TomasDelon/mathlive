@@ -1,3 +1,4 @@
+import { MAX_LATEX_INPUT_LENGTH } from './latex-limits';
 import { Atom } from './atom-class';
 
 import {
@@ -6,7 +7,7 @@ import {
   getEnvironmentDefinition,
 } from '../latex-commands/definitions-utils';
 import { alignedatColumnCount } from '../latex-commands/environment-types';
-import type { ColumnFormat } from '../atoms/array';
+import type { ArrayAtom, ColumnFormat } from '../atoms/array';
 
 import { ErrorAtom } from '../atoms/error';
 import { GroupAtom } from '../atoms/group';
@@ -45,7 +46,7 @@ import { isArray } from '../common/types';
 import { LatexResourceLimitError } from '../public/latex-errors';
 
 const MAX_LATEX_TOKENS = 32_768;
-const MAX_LATEX_INPUT_LENGTH = 32_768;
+
 const MAX_LATEX_PARSE_DEPTH = 128;
 const MAX_STALLED_CHECKS = 1_000;
 
@@ -107,6 +108,7 @@ export interface ParsingContext {
   // When in tabular mode, `"&"` is interpreted as a column separator and
   // `"\\"` as a row separator. Used for matrixes, etc...
   tabular: boolean;
+  textScope?: 'alignment' | 'operand';
 }
 
 /**
@@ -872,6 +874,7 @@ export class Parser {
   scanEnvironment(): Atom | null {
     const start = this.index;
     // An environment starts with a \begin command
+    const environmentStart = this.index;
     if (!this.match('\\begin')) return null;
 
     // The \begin command is immediately followed by the environment
@@ -921,9 +924,12 @@ export class Parser {
     }
 
     this.beginContext({ tabular: def.tabular, root: def.rootOnly });
+    this.parsingContext.textScope =
+      envName === 'alignedat' ? 'alignment' : 'operand';
 
     const array: Atom[][][] = [];
     const rowGaps: Dimension[] = [];
+    const rowLines: number[] = [];
     let row: Atom[][] = [];
     let closed = false;
     let invalidGap = false;
@@ -969,6 +975,11 @@ export class Parser {
           rowGaps.push(gap ?? { dimension: 0 });
           array.push(row);
           row = [];
+          // A block boundary belongs to the array, never to its first cell.
+          if (envName === 'array') {
+            this.skipWhitespace();
+            if (this.match('\\hline')) rowLines.push(array.length);
+          }
         } else {
           this.mathlist.push(
             ...this.scan((token) =>
@@ -995,6 +1006,14 @@ export class Parser {
     // environment
     if (def.rootOnly) this.index = this.tokens.length;
 
+    // A partial authored system is not a completed proposition. Preserve the
+    // rejected source instead of silently manufacturing its closing environment.
+    if (!closed && ['cases', 'array'].includes(envName)) {
+      return new ErrorAtom(
+        tokensToString(this.tokens.slice(environmentStart, this.index))
+      );
+    }
+
     if (envName === 'alignedat') {
       // Reject excess cells before ArrayAtom can fold them into another row.
       const columns = alignedatColumnCount(args[0]);
@@ -1011,12 +1030,34 @@ export class Parser {
       }
     }
 
-    return def.createAtom(
+    const result = def.createAtom(
       envName,
       array,
       rowGaps,
       args,
       this.context.maxMatrixCols
+    );
+    if (rowLines.length && result?.type === 'array')
+      (result as ArrayAtom).rowLines = rowLines;
+    return result;
+  }
+
+  // Plain empty text in a mathematical input contributes no caret stop.
+  // Keep explicit text styles, standalone text and annotation scopes even
+  // when a host enables contextual keys only after importing the source.
+  private ownsEmptyText(): boolean {
+    let standalone = true;
+    for (let owner = this.parsingContext.parent; owner; owner = owner.parent) {
+      if (owner.textScope === 'alignment') return true;
+      if (owner.mathlist[owner.mathlist.length - 1]?.command === '\\qquad')
+        return true;
+      if (owner.textScope === 'operand' || owner.mathlist.length)
+        standalone = false;
+    }
+    return (
+      standalone &&
+      (Object.keys(this.style).length > 0 ||
+        (this.contextDepth === 2 && this.index === this.tokens.length))
     );
   }
 
@@ -1044,7 +1085,7 @@ export class Parser {
    * @param done - A predicate indicating if a token signals the end of a
    * group
    */
-  scan(done?: (token: Token) => boolean): Atom[] {
+  scan(done?: (token: Token) => boolean, emptyStyle?: PrivateStyle): Atom[] {
     this.beginContext();
 
     // Default group end marker
@@ -1091,6 +1132,8 @@ export class Parser {
       ];
     } else result = this.mathlist;
 
+    // The scan scope owns declarations even when there is no glyph.
+    if (emptyStyle && !result.length) Object.assign(emptyStyle, this.style);
     this.endContext();
 
     return result;
@@ -1544,9 +1587,21 @@ export class Parser {
 
     if (type === 'text') {
       this.beginContext({ mode: 'text' });
-      do this.mathlist.push(...this.scan());
-      while (!this.match('<}>') && !this.end());
+      let closed = false;
+      const emptyStyle: PrivateStyle = {};
+      do this.mathlist.push(...this.scan(undefined, emptyStyle));
+      while (!(closed = this.match('<}>')) && !this.end());
       const atoms = this.mathlist;
+      // Explicit text-mode scopes retain a real zero-character editing zone,
+      // including its final text style. Missing closing braces never acquire
+      // this state. Generic math-mode text arguments (e.g. mbox) stay native.
+      if (
+        closed &&
+        mode === 'text' &&
+        atoms.length === 0 &&
+        this.ownsEmptyText()
+      )
+        atoms.push(new TextAtom('', '', emptyStyle));
       this.endContext();
       // this.index -= 1;
       // const s = this.scanLiteralGroup();
@@ -1577,6 +1632,7 @@ export class Parser {
     let result: null | Argument = null;
     if (type === 'expression') {
       this.beginContext({ mode: 'math' });
+      this.parsingContext.textScope = 'operand';
       do this.mathlist.push(...this.scan());
       while (!this.match('<}>') && !this.end());
       const atoms = this.mathlist;
