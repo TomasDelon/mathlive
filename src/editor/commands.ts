@@ -3,6 +3,7 @@ import { isArray } from '../common/types';
 import { SelectorPrivate, CommandRegistry } from './types';
 
 import type { _Mathfield } from '../editor-mathfield/mathfield-private';
+import type { _Model } from '../editor-model/model-private';
 import { requestUpdate } from '../editor-mathfield/render';
 import {
   updateAutocomplete,
@@ -21,6 +22,7 @@ type CommandTarget = 'model' | 'mathfield' | 'virtual-keyboard';
 
 interface CommandOptions {
   target: CommandTarget;
+  recordsCommittedState?: (model: _Model, selector: SelectorPrivate) => boolean;
   audioFeedback?: 'keypress' | 'spacebar' | 'delete' | 'plonk' | 'return';
   canUndo?: boolean;
   changeContent?: boolean; // To update popover
@@ -91,6 +93,20 @@ export function perform(
     args = command.slice(1);
   } else selector = command;
 
+  const columnEdit =
+    selector === 'addColumnPairBefore' ||
+    selector === 'addColumnPairAfter' ||
+    selector === 'removeColumnPair' ||
+    selector === 'clearArrayCell' ||
+    selector === 'addColumnBefore' ||
+    selector === 'addColumnAfter' ||
+    selector === 'removeColumn';
+  if (
+    ((selector === 'setEnvironment' || selector === 'toggleArraySeparator') &&
+      args.length !== 1) ||
+    (columnEdit && args.length)
+  )
+    return false;
   const info = COMMANDS[selector];
   const commandTarget = info?.target;
 
@@ -102,7 +118,9 @@ export function perform(
       return false;
     }
 
-    const recordEdit = /^(delete|add)/.test(selector);
+    const recordEdit =
+      /^(delete|add)/.test(selector) &&
+      !info?.recordsCommittedState?.(mathfield.model, selector);
     if (recordEdit && selector !== 'deleteBackward')
       mathfield.flushInlineShortcutBuffer();
 
@@ -110,7 +128,15 @@ export function perform(
 
     const rootBefore = mathfield.model.root;
     const changeCounter = rootBefore.changeCounter;
-    COMMANDS[selector]!.fn(mathfield.model, ...args);
+    const handlerResult = COMMANDS[selector]!.fn(mathfield.model, ...args);
+    if (
+      !handlerResult &&
+      (selector === 'backspaceAlignedRow' ||
+        selector === 'setEnvironment' ||
+        selector === 'toggleArraySeparator' ||
+        columnEdit)
+    )
+      return false;
 
     if (
       recordEdit &&
