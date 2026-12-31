@@ -1,3 +1,4 @@
+import { DEFAULT_KEYBINDINGS } from '../editor/keybindings-definitions';
 import type { Selector } from '../public/commands';
 
 import { splitGraphemes } from '../core/grapheme-splitter';
@@ -5,20 +6,38 @@ import { Atom } from '../core/atom';
 
 import { keyboardEventToChar, keyboardEventToString } from '../editor/keyboard';
 import { getInlineShortcut } from '../editor/shortcuts';
-import { getCommandForKeybinding } from '../editor/keybindings';
+import { getMatchingKeybinding } from '../editor/keybindings';
 import { HAPTIC_FEEDBACK_DURATION, SelectorPrivate } from '../editor/commands';
 import {
   getActiveKeyboardLayout,
   validateKeyboardLayout,
 } from '../editor/keyboard-layout';
 
-import { moveAfterParent } from '../editor-model/commands-move';
+import {
+  moveAfterParent,
+  hasNativeTabTarget,
+} from '../editor-model/commands-move';
 import { range } from '../editor-model/selection-utils';
+import {
+  canContinueAlignedRow,
+  canSplitAlignedRow,
+  canBackspaceAlignedRow,
+  canDeleteAlignedBoundary,
+  canToggleRowComment,
+  rowTabAction,
+  canCenterAlignedContinuation,
+  insertContinuationOperator,
+  canAscendContinuation,
+  isInRowComment,
+  isRowCommentAtom,
+  canRemoveEmptyRowComment,
+  canContinueRowComment,
+  advanceMatrixOperation,
+} from '../editor-model/array';
 
 import { complete, removeSuggestion, updateAutocomplete } from './autocomplete';
 import { getLatexGroupBody } from './mode-editor-latex';
 import { getDefinition } from '../latex-commands/definitions-utils';
-import { requestUpdate } from './render';
 import type { _Mathfield } from './mathfield-private';
 import { removeIsolatedSpace, smartMode } from './smartmode';
 import { showKeystroke } from './keystroke-caption';
@@ -197,8 +216,10 @@ export function onKeystroke(
     // e.g. "slope = rise/run"
     // A bound quote explicitly chooses the mode. Resolve it before smart
     // mode can reinterpret the preceding word and reverse the toggle.
-    if (mathfield.options.smartMode && !shortcut && evt.key === '"')
-      selector = getCommandForKeybinding(mathfield.keybindings, model.mode, evt);
+    if (mathfield.options.smartMode && !shortcut && evt.key === '"') {
+      selector = (getMatchingKeybinding(mathfield.keybindings, model.mode, evt)
+        ?.command ?? '') as Selector | '' | [Selector, ...any[]];
+    }
     if (mathfield.options.smartMode && !selector) {
       if (shortcut) {
         // If we found a shortcut (e.g. "alpha"),
@@ -217,12 +238,150 @@ export function onKeystroke(
   // Shift+Backquote is a keybinding that inserts "\~"", but "~~" is a
   // shortcut for "\approx" and needs to have priority over Shift+Backquote
   if (!shortcut) {
-    if (!selector) {
-      selector = getCommandForKeybinding(
-        mathfield.keybindings,
-        model.mode,
-        evt
-      );
+    const binding = selector
+      ? undefined
+      : getMatchingKeybinding(mathfield.keybindings, model.mode, evt);
+    if (binding) selector = binding.command as Selector | [Selector, ...any[]];
+
+    const customBinding =
+      binding && !DEFAULT_KEYBINDINGS.includes(binding.source);
+    if (selector === 'selectRow' && evt.isComposing) return true;
+    if (
+      selector === 'toggleRowComment' &&
+      ((!customBinding && !mathfield.options.experimentalRowContinuation) ||
+        evt.isComposing ||
+        evt.getModifierState?.('AltGraph') ||
+        !mathfield.isSelectionEditable ||
+        !canToggleRowComment(model))
+    )
+      return true;
+
+    if (
+      !customBinding &&
+      mathfield.options.experimentalRowContinuation &&
+      mathfield.isSelectionEditable &&
+      !evt.isComposing &&
+      !evt.ctrlKey &&
+      !evt.metaKey &&
+      !evt.altKey
+    ) {
+      const rowEnter =
+        !selector &&
+        /^(shift\+)?\[(Enter|Return|NumpadEnter)\]$/.test(keystroke);
+      const enter = rowEnter && !evt.shiftKey;
+      if (rowEnter && evt.shiftKey && advanceMatrixOperation(model)) {
+        evt.preventDefault();
+        evt.stopPropagation();
+        return false;
+      }
+      const tab = keystroke === '[Tab]' || keystroke === 'shift+[Tab]';
+      const nativeTab =
+        tab &&
+        hasNativeTabTarget(
+          model,
+          evt.shiftKey ? 'backward' : 'forward',
+          (atom) => {
+            const parent = atom.parent as any;
+            const layout =
+              parent?.type === 'array' &&
+              (parent.isRootPropositionStack ||
+                (parent.environmentName === 'alignedat' &&
+                  (parent.parent === model.root ||
+                    parent.parent?.isRootPropositionStack)));
+            return (
+              !(atom.type === 'first' && layout) &&
+              !(atom.mode === 'text' && isRowCommentAtom(atom))
+            );
+          }
+        );
+      if (!nativeTab && isInRowComment(model)) {
+        // A trailing annotation belongs to its row. Skip text-zone selection
+        // and use MathLive's normal placeholder and host focus traversal.
+        if (keystroke === '[Tab]' && selector === 'moveToNextGroup')
+          selector = 'moveToNextPlaceholder';
+        const commentBack =
+          evt.shiftKey &&
+          keystroke === 'shift+[Tab]' &&
+          selector === 'moveToPreviousGroup';
+        const removeComment =
+          !evt.shiftKey &&
+          keystroke === '[Backspace]' &&
+          selector === 'deleteBackward' &&
+          canRemoveEmptyRowComment(model);
+        const commentEnter = enter && canContinueRowComment(model);
+        if (commentBack || removeComment || commentEnter) {
+          evt.preventDefault();
+          evt.stopPropagation();
+          if (commentBack) mathfield.executeCommand('leaveRowComment');
+          else if (removeComment)
+            mathfield.executeCommand('removeEmptyRowComment');
+          else if (commentEnter) mathfield.executeCommand('continueRowComment');
+          return false;
+        }
+      }
+      const centerTab =
+        !nativeTab &&
+        evt.shiftKey &&
+        keystroke === 'shift+[Tab]' &&
+        selector === 'moveToPreviousGroup';
+      const ascend = enter && canAscendContinuation(model);
+      if (
+        ascend ||
+        ((enter || centerTab) && canCenterAlignedContinuation(model))
+      ) {
+        evt.preventDefault();
+        evt.stopPropagation();
+        mathfield.executeCommand(
+          ascend
+            ? ['moveAlignedContinuation', 'parent']
+            : 'centerAlignedContinuation'
+        );
+        return false;
+      }
+      if (
+        !nativeTab &&
+        keystroke === '[Tab]' &&
+        selector === 'moveToNextGroup'
+      ) {
+        const action = rowTabAction(model);
+        if (action) {
+          evt.preventDefault();
+          evt.stopPropagation();
+          if (action === 'descend')
+            mathfield.executeCommand(['moveAlignedContinuation', 'deeper']);
+          else if (action === 'comment')
+            mathfield.executeCommand('enterRowComment');
+          return false;
+        }
+      }
+
+      // A veto still consumes the eligible key. Never dispatch a fallback
+      // native edit after a refused structural transaction.
+      let continuation: SelectorPrivate | undefined;
+      if (enter && canContinueAlignedRow(model))
+        continuation = 'continueAlignedRow';
+      else if (enter && canSplitAlignedRow(model))
+        continuation = 'splitAlignedRow';
+      else if (
+        !evt.shiftKey &&
+        (!selector || selector === 'deleteBackward') &&
+        keystroke === '[Backspace]' &&
+        canBackspaceAlignedRow(model)
+      )
+        continuation = 'backspaceRowBoundary';
+      else if (
+        !evt.shiftKey &&
+        selector === 'deleteForward' &&
+        keystroke === '[Delete]' &&
+        canDeleteAlignedBoundary(model)
+      )
+        continuation = 'deleteAlignedBoundary';
+      if (continuation) {
+        evt.preventDefault();
+        evt.stopPropagation();
+        mathfield.executeCommand(continuation);
+        return false;
+      }
     }
 
     // 5.4 Handle the return/enter key
@@ -443,7 +602,24 @@ export function onKeystroke(
     // Make the substitution to be undoable
     //
     // Revert to the state before the beginning of the shortcut
-    model.setState(buffer[stateIndex].state);
+    const previous = buffer[buffer.length - 1].state;
+    const initial = buffer[stateIndex].state;
+    model.setState(initial);
+    const replaced = insertContinuationOperator(model, shortcut, previous);
+    if (replaced !== undefined) {
+      // Restore the provisional key on veto, unless a host listener edited
+      // the field synchronously during beforeinput.
+      if (
+        !replaced &&
+        JSON.stringify(model.getState()) === JSON.stringify(initial)
+      )
+        model.setState(previous);
+      mathfield.flushInlineShortcutBuffer();
+      mathfield.dirty = true;
+      mathfield.scrollIntoView();
+      evt.preventDefault();
+      return false;
+    }
     // Insert the keystrokes as regular characters
     let keystrokes = buffer[buffer.length - 1].keystrokes;
     keystrokes = keystrokes.slice(shortcutLength - 1);
@@ -838,6 +1014,36 @@ function getLeftSiblings(mf: _Mathfield): Atom[] {
 function insertMathModeChar(mathfield: _Mathfield, c: string): void {
   const model = mathfield.model;
 
+  const buffer = mathfield.inlineShortcutBuffer,
+    trial = buffer[buffer.length - 1];
+  // onKeystroke provisionally records a printable key before native insertion.
+  // A veto must discard that trial, while retaining earlier accepted keys.
+  const tentative =
+    trial?.keystrokes[trial.keystrokes.length - 1] === c &&
+    trial.state.content === model.root.toJson() &&
+    trial.state.mode === model.mode &&
+    JSON.stringify(trial.state.selection.ranges) ===
+      JSON.stringify(model.selection.ranges);
+  const discardRejectedTrial = () => {
+    if (!tentative || buffer[buffer.length - 1] !== trial) return;
+    if (
+      trial.state.content === model.root.toJson() &&
+      trial.state.mode === model.mode &&
+      JSON.stringify(trial.state.selection.ranges) ===
+        JSON.stringify(model.selection.ranges)
+    )
+      buffer.pop();
+    else mathfield.flushInlineShortcutBuffer();
+  };
+
+  // Keep the accepted key in the native shortcut buffer. A following
+  // character can complete e.g. <= or >= using the host's own definitions.
+  const replaced = insertContinuationOperator(model, c);
+  if (replaced !== undefined) {
+    if (!replaced) discardRejectedTrial();
+    return;
+  }
+
   // Check if we should format scientific notation before processing the character
   // This needs to happen before special character handling (like space)
   // After formatting, continue to insert the triggering character
@@ -848,9 +1054,7 @@ function insertMathModeChar(mathfield: _Mathfield, c: string): void {
   // non-US keyboards, on which, for example, the '^' key is
   // not mapped to 'Shift-Digit6'.
   const selector:
-    | undefined
-    | SelectorPrivate
-    | [SelectorPrivate, ...unknown[]] = (
+    undefined | SelectorPrivate | [SelectorPrivate, ...unknown[]] = (
     {
       '^': 'moveToSuperscript',
       '_': 'moveToSubscript',
@@ -943,8 +1147,10 @@ function insertMathModeChar(mathfield: _Mathfield, c: string): void {
       insertionMode: 'replaceSelection',
       selectionMode: wasPlaceholderSelected ? 'after' : 'placeholder',
     })
-  )
+  ) {
+    discardRejectedTrial();
     return;
+  }
 
   mathfield.snapshot(`insert-${model.at(model.position).type}`);
 
